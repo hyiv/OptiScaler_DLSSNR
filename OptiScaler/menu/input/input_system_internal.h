@@ -1,14 +1,18 @@
-﻿#pragma once
+#pragma once
 
 #include "input_system.h"
 
 #include <Windows.h>
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include <winerror.h>
 #include <Xinput.h>
 
@@ -77,6 +81,12 @@ struct DirectInputDeviceSlot
     bool InUse = false;
     void* Device = nullptr;
     DirectInputDeviceKind Kind = DirectInputDeviceKind::Other;
+    // Keys and buttons the game was told are down, their releases stay owed to it while input is blocked
+    std::bitset<256> DownSeenByGame;
+    // Buffered events from before it came while input was blocked, cleared once the game read the queue empty
+    std::optional<DWORD> BlockedUntilTick;
+    // Last GetDeviceState the game read, replayed while blocked so throttles and pedals keep their position
+    std::vector<BYTE> LastState;
 };
 
 enum class HidDeviceKind
@@ -122,6 +132,9 @@ struct InputState
     HWND InputRootHwnd = nullptr;
 
     WNDPROC OriginalWndProc = nullptr;
+    // Each subclassed window's own original, another WndProc on top of ours can keep calling us for a window we
+    // no longer track
+    std::unordered_map<HWND, WNDPROC> OriginalWndProcs;
 
     bool Initialized = false;
     bool HooksInstalled = false;
@@ -448,10 +461,6 @@ extern SetWindowsHookExA_t o_SetWindowsHookExA;
 extern SetWindowsHookExW_t o_SetWindowsHookExW;
 extern UnhookWindowsHookEx_t o_UnhookWindowsHookEx;
 extern GameInputCreate_t o_GameInputCreate;
-extern XInputGetState_t o_XInputGetState;
-extern XInputGetState_t o_XInputGetStateEx;
-extern XInputGetKeystroke_t o_XInputGetKeystroke;
-extern XInputSetState_t o_XInputSetState;
 extern DirectInput8Create_t o_DirectInput8Create;
 extern DirectInputCreateA_t o_DirectInputCreateA;
 extern DirectInputCreateW_t o_DirectInputCreateW;
@@ -476,43 +485,38 @@ class ScopedHookBypass
     ScopedHookBypass& operator=(ScopedHookBypass&&) = delete;
 };
 
+// Dynamic input hook installation may run without the state mutex
+std::mutex& GetDetourTransactionMutex();
+
 // Lifecycle
 bool InstallHooks();
-void RemoveHooks();
-void ReleaseTrackedWindowsHooksLocked();
+bool RemoveHooks();
+bool ReleaseTrackedWindowsHooksLocked();
 
 // GameInput / Windows.Gaming.Input
-void UpdateGameInputIntegrationLocked();
-void RemoveGameInputHooksLocked();
+void UpdateGameInputIntegration();
+bool RemoveGameInputHooksLocked();
 HRESULT WINAPI hkGameInputCreate(void** gameInput);
 
 // XInput
-void UpdateXInputIntegrationLocked();
-void RemoveXInputHooksLocked();
-DWORD WINAPI hkXInputGetState(DWORD userIndex, XINPUT_STATE* state);
-DWORD WINAPI hkXInputGetStateEx(DWORD userIndex, XINPUT_STATE* state);
-DWORD WINAPI hkXInputGetKeystroke(DWORD userIndex, DWORD reserved, PXINPUT_KEYSTROKE keystroke);
-DWORD WINAPI hkXInputSetState(DWORD userIndex, XINPUT_VIBRATION* vibration);
+void UpdateXInputIntegration();
+bool RemoveXInputHooksLocked();
+void DrainXInputKeystrokesLocked();
 
 // DirectInput
-void UpdateDirectInputIntegrationLocked();
-void RemoveDirectInputHooksLocked();
+void UpdateDirectInputIntegration();
+bool RemoveDirectInputHooksLocked();
+void EndDirectInputBlockLocked();
 HRESULT WINAPI hkDirectInput8Create(HINSTANCE instance, DWORD version, REFIID riid, LPVOID* out, LPUNKNOWN outer);
 HRESULT WINAPI hkDirectInputCreateA(HINSTANCE instance, DWORD version, void** out, LPUNKNOWN outer);
 HRESULT WINAPI hkDirectInputCreateW(HINSTANCE instance, DWORD version, void** out, LPUNKNOWN outer);
 HRESULT WINAPI hkDirectInputCreateEx(HINSTANCE instance, DWORD version, REFIID riid, LPVOID* out, LPUNKNOWN outer);
-HRESULT WINAPI hkDirectInputCreateDeviceA(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer);
-HRESULT WINAPI hkDirectInputCreateDeviceW(void* directInput, REFGUID guid, void** device, LPUNKNOWN outer);
-HRESULT WINAPI hkDirectInputGetDeviceState(void* device, DWORD dataSize, LPVOID data);
-HRESULT WINAPI hkDirectInputGetDeviceData(void* device, DWORD objectDataSize, LPDIDEVICEOBJECTDATA data, LPDWORD inOut,
-                                          DWORD flags);
-ULONG WINAPI hkDirectInputDeviceRelease(void* device);
 
 // Target/input window
 void SetTargetWindow(HWND hwnd, bool isUwp, bool useWndProcSubclass);
 void SetInputWindow(HWND hwnd, bool useWndProcSubclass, bool explicitInputHwnd);
 bool InstallWindowSubclass(HWND hwnd);
-void RemoveWindowSubclass();
+bool RemoveWindowSubclass(bool preserveLostChain = false);
 bool TryGetWindowProc(HWND hwnd, WNDPROC* wndProc);
 void ClearTargetWindowLocked();
 void ClearInputWindowLocked();
@@ -532,6 +536,8 @@ bool ShouldApplyBlockingPolicyLocked();
 bool ShouldBlockKeyboardInputLocked();
 bool ShouldBlockMouseInputLocked();
 bool ShouldBlockCursorInputLocked();
+void HandleBlockingFocusGainLocked();
+void HandleBlockingFocusLossLocked();
 void LogInputHealthSnapshotLocked(const char* origin);
 void PollInputFallbackLocked();
 
@@ -558,6 +564,8 @@ void UpdateMousePositionFromClient(HWND hwnd, LPARAM lParam);
 bool ProcessRemovedMessage(MSG* msg);
 void ConsumeMessage(MSG* msg);
 SHORT RealGetAsyncKeyStateSafe(int vk);
+SHORT WithTakenAsyncKeyPress(int vk, SHORT state, bool blocked);
+void ForgetTakenAsyncKeyPresses();
 SHORT RealGetKeyStateSafe(int vk);
 BOOL RealGetCursorPosSafe(LPPOINT point);
 void SetMouseDownFromRawState(int button, DWORD messageTime, bool blocked);
@@ -578,8 +586,8 @@ void SanitizeRawMouseAllLocked(RAWINPUT& input);
 void SanitizeRawMouseKeepAllowedButtonUpsLocked(RAWINPUT& input, USHORT allowedButtonUpFlags);
 void SanitizeRawKeyboardLocked(RAWINPUT& input);
 int NormalizeRawKeyboardVirtualKey(const RAWKEYBOARD& keyboard);
-// Returns true when this packet must still reach the game -- a key release it is owed, because it
-// saw the matching press before the menu opened. Everything else returns false and may be withheld.
+// Returns true when this packet must still reach the game because it contains an input release
+// the game is owed. The GetRawInputData hook sanitizes the packet before the game receives it.
 bool HandleRawInputLocked(HRAWINPUT rawInputHandle);
 
 // Win32 hook tracking
@@ -597,7 +605,7 @@ int WindowsHookMouseMessageToButton(int hookType, WPARAM wParam, LPARAM lParam);
 HOOKPROC GetWindowsHookProxyProc(std::size_t slotIndex);
 LRESULT CALLBACK InvokeWindowsHookProxy(std::size_t slotIndex, int code, WPARAM wParam, LPARAM lParam);
 void UpdateExternalMouseHookLocked();
-void RemoveExternalMouseHookLocked();
+bool RemoveExternalMouseHookLocked();
 void EnsureExternalRawInputSinkLocked();
 void PumpExternalRawInputSinkLocked();
 void RemoveExternalRawInputSinkLocked();
